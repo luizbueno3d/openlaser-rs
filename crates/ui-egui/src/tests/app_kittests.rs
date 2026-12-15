@@ -18,17 +18,19 @@ type H = egui_kittest::Harness<'static, OpenLaserApp>;
 
 // ---- doubles ----------------------------------------------------------------------------------------------------------
 
+/// Counts the dialogs opened (`.0`). `.1` scripts the save dialog: the path the person picks, taken by the next poll;
+/// while it is empty a dialog stays open.
 #[derive(Clone, Default)]
-struct Files(Arc<AtomicUsize>);
+struct Files(Arc<AtomicUsize>, Arc<std::sync::Mutex<Option<String>>>);
 impl FileDialogs for Files {
     fn open(&mut self, _kind: DialogKind) -> DialogTicket {
         DialogTicket(self.0.fetch_add(1, Ordering::SeqCst) as u64 + 1)
     }
     fn poll(&mut self, _ticket: DialogTicket) -> Option<Option<(String, Vec<u8>)>> {
-        None
+        self.1.lock().ok()?.take().map(|path| Some((path, Vec::new())))
     }
     fn save(&mut self, _kind: DialogKind, _bytes: Vec<u8>) -> DialogTicket {
-        DialogTicket(0)
+        DialogTicket(self.0.fetch_add(1, Ordering::SeqCst) as u64 + 1)
     }
 }
 
@@ -1601,6 +1603,104 @@ fn hidden_window_still_polls_while_active() {
     assert!(h.state().seam.polls >= before + 3);
     assert!(h.state().ui.machine_active);
     assert!(h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_millis(250));
+}
+
+// ---- saving a project -----------------------------------------------------------------------------------------------------
+
+/// Save on a new document asks where once (adding `.olp` to a bare name), later Saves write the same file with no
+/// dialog, Save As asks again, and reopening the file brings the layer's cut settings back.
+#[test]
+fn save_asks_where_once_and_the_cut_settings_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::default();
+    let mut h = harness_with(Options { human: Box::new(HumanFrames), files: files.clone(), ..Options::default() });
+    let mut project = (*used_project()).clone();
+    project.next_id = 3; // past the fixture's two shapes, as a document made in the app always is
+    h.state_mut().session_mut().open_project(project, None, None).unwrap();
+    let set = |h: &mut H, speed: u32, power: u32| {
+        let p = serde_json::json!({ "layer": 0, "galvo": { "speedMmS": speed, "powerPct": power }, "passes": 3 });
+        h.state_mut().session_mut().execute_as(Origin::Human, "layer.cutSettings.set", p).unwrap();
+    };
+    set(&mut h, 1234, 37);
+    h.run();
+
+    // Save (toolbar): nothing is written until the person picks a place.
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(files.0.load(Ordering::SeqCst), 1, "{}", h.state().ui.status_message);
+    assert_eq!(h.state().pending_dialogs.len(), 1);
+    assert!(h.state().session().active().unwrap().dirty());
+    *files.1.lock().unwrap() = Some(dir.path().join("logo cliente").to_string_lossy().into_owned());
+    h.run();
+    let saved = dir.path().join("logo cliente.olp");
+    assert!(saved.is_file(), "{}", h.state().ui.status_message);
+    assert!(h.state().ui.status_message.contains("logo cliente.olp"), "{}", h.state().ui.status_message);
+    assert!(h.state().pending_dialogs.is_empty());
+    let doc = h.state().session().active().unwrap().clone();
+    assert_eq!(doc.path.as_deref(), saved.to_str());
+    assert!(!doc.dirty());
+
+    // A later change, then Save: the same file, no dialog.
+    set(&mut h, 2500, 55);
+    h.state_mut().invoke_ui_action("file.save");
+    h.run();
+    assert_eq!(files.0.load(Ordering::SeqCst), 1, "Save on a saved document must not ask again");
+    let doc = h.state().session().active().unwrap().clone();
+    assert!(!doc.dirty(), "{}", h.state().ui.status_message);
+
+    // Save As asks again and moves the document to the new file.
+    h.state_mut().invoke_ui_action("file.saveAs");
+    h.run();
+    assert_eq!(files.0.load(Ordering::SeqCst), 2);
+    let copy = dir.path().join("copia.OLP");
+    *files.1.lock().unwrap() = Some(copy.to_string_lossy().into_owned());
+    h.run();
+    assert!(copy.is_file(), "{}", h.state().ui.status_message);
+    assert_eq!(h.state().session().active().unwrap().path.as_deref(), copy.to_str());
+
+    // A month later: a new document, then the first file is opened again.
+    h.state_mut().session_mut().execute_as(Origin::Human, "file.new", serde_json::json!({})).unwrap();
+    h.state_mut().session_mut().execute_as(Origin::Human, "file.open", serde_json::json!({ "path": saved })).unwrap();
+    let reopened = h.state().session().active().unwrap().clone();
+    assert_eq!(*reopened.project, *doc.project);
+    let op = &reopened.project.layers.colors[0].ops[0];
+    assert_eq!(op.galvo.speed, openlaser_types::MmPerS::new(2500.0).unwrap());
+    assert_eq!(op.galvo.power, openlaser_types::Percent::new(55.0).unwrap());
+    assert_eq!(op.passes, 3);
+    assert_eq!(reopened.project.shapes.len(), 2);
+}
+
+/// A cancelled save dialog writes nothing and leaves the document unsaved.
+#[test]
+fn cancelled_save_dialog_writes_nothing() {
+    struct Cancel;
+    impl FileDialogs for Cancel {
+        fn open(&mut self, _: DialogKind) -> DialogTicket {
+            DialogTicket(1)
+        }
+        fn poll(&mut self, _: DialogTicket) -> Option<Option<(String, Vec<u8>)>> {
+            Some(None)
+        }
+        fn save(&mut self, _: DialogKind, _: Vec<u8>) -> DialogTicket {
+            DialogTicket(1)
+        }
+    }
+    let mut h = harness();
+    h.state_mut().services.files = Box::new(Cancel);
+    h.state_mut().session_mut().open_project((*used_project()).clone(), None, None).unwrap();
+    h.state_mut().invoke_ui_action("file.saveAs");
+    h.run();
+    assert!(h.state().pending_dialogs.is_empty());
+    assert!(h.state().session().active().unwrap().path.is_none());
+    assert!(h.state().ui.status_message.contains("cancelled"), "{}", h.state().ui.status_message);
+}
+
+#[test]
+fn olp_is_added_only_when_missing() {
+    assert_eq!(crate::app::with_olp_extension("a/logo".into()), "a/logo.olp");
+    assert_eq!(crate::app::with_olp_extension("a/logo.v2".into()), "a/logo.v2.olp");
+    assert_eq!(crate::app::with_olp_extension("a/logo.olp".into()), "a/logo.olp");
+    assert_eq!(crate::app::with_olp_extension("a/LOGO.OLP".into()), "a/LOGO.OLP");
 }
 
 // ---- provenance ----------------------------------------------------------------------------------------------------------

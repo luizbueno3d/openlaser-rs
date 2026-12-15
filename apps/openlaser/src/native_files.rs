@@ -85,7 +85,10 @@ impl FileDialogs for NativeFiles {
         let save = filtered(self.dialog.clone(), kind).save_file();
         self.queue(async move {
             let file = save.await?;
-            file.write(&bytes).await.ok()?;
+            // Empty `bytes` = the caller only wants the path and writes the file itself (project Save).
+            if !bytes.is_empty() {
+                file.write(&bytes).await.ok()?;
+            }
             Some((file.path().to_string_lossy().into_owned(), Vec::new()))
         })
     }

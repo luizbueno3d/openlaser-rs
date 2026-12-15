@@ -813,6 +813,16 @@ impl OpenLaserApp {
                 let origin = self.origin();
                 self.pending_dialogs.push((ticket, kind, origin));
             }
+            // Save writes the document's own file; a document with no file yet, and Save As, ask a person where.
+            "file.save" if self.session.active().is_some_and(|d| d.path.is_some()) => {
+                self.execute_widget(id, serde_json::Value::Null);
+            }
+            "file.save" | "file.saveAs" => {
+                // No bytes: the dialog only picks the path, and `file.saveAs` writes the project there atomically.
+                let ticket = self.services.files.save(DialogKind::SaveProject, Vec::new());
+                let origin = self.origin();
+                self.pending_dialogs.push((ticket, DialogKind::SaveProject, origin));
+            }
             "view.cameraBackground" => {
                 self.ui.camera_background = !self.ui.camera_background;
                 self.set_status(if self.ui.camera_background {
@@ -1158,6 +1168,22 @@ impl OpenLaserApp {
             match self.services.files.poll(ticket) {
                 None => pending.push((ticket, kind, origin)),
                 Some(None) => self.set_status(crate::i18n::t("File selection cancelled", "Seleção de arquivo cancelada")),
+                Some(Some((path, _bytes))) if kind == DialogKind::SaveProject => {
+                    if self.safety_active() {
+                        self.set_status(crate::i18n::t(
+                            "A machine is active; the project was not saved. Stop first, then save again.",
+                            "Há uma máquina ativa; o projeto não foi salvo. Pare primeiro e salve de novo.",
+                        ));
+                        continue;
+                    }
+                    let path = with_olp_extension(path);
+                    let name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("file").to_owned();
+                    let message = match self.session.execute_as(origin, "file.saveAs", serde_json::json!({ "path": path })) {
+                        Ok(_) => crate::tf!("Saved {name}", "Salvo: {name}"),
+                        Err(e) => e.to_string(),
+                    };
+                    self.set_status(message);
+                }
                 Some(Some((path, _bytes))) => {
                     if self.safety_active() {
                         self.set_status(crate::i18n::t(
@@ -1405,6 +1431,11 @@ impl eframe::App for OpenLaserApp {
         self.stop_overlay(&ctx);
         self.last_elements = std::mem::take(&mut self.elements);
     }
+}
+
+/// The path a project is saved to: `.olp` is added when the person typed a name without it.
+pub(crate) fn with_olp_extension(path: String) -> String {
+    if std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("olp")) { path } else { format!("{path}.olp") }
 }
 
 /// Anything that opens a file dialog or replaces the document: refused while a machine is active (UI §7.2).
