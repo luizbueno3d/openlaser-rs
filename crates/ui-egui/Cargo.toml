@@ -35,3 +35,4 @@ log = { workspace = true }
 egui_kittest = { workspace = true }
 openlaser-lmc-sim = { workspace = true }
 openlaser-testkit = { workspace = true }
+tempfile = { workspace = true }
