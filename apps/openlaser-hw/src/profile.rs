@@ -261,8 +261,8 @@ pub fn refuse_writes_over_skipped(skipped: &[String]) -> Result<(), HwError> {
 pub fn run(o: &ProfileOpts, term: &mut dyn Terminal, env: &mut Env) -> Result<(), HwError> {
     require_tty(term, "profile")?;
     let dir = env.profiles_dir.clone().ok_or_else(|| HwError::Failed("no per-user data folder for machine profiles on this system".to_owned()))?;
-    let (machines, skipped) = openlaser_format::machines::load_all(Some(&dir));
-    for s in &skipped {
+    let openlaser_format::machines::LoadedProfiles { profiles: machines, skipped, notes } = openlaser_format::machines::load_split(Some(&dir));
+    for s in skipped.iter().chain(&notes) {
         term.write(&format!("note: {}\n", crate::plain::field(s, crate::plain::MESSAGE_MAX_CHARS)));
     }
     if !matches!(o.action, ProfileAction::Show) {

@@ -10,17 +10,37 @@ pub fn profiles_dir() -> Option<PathBuf> {
     craft_settings::paths::data_dir("OpenLaser").map(|dir| dir.join("machines"))
 }
 
-/// Loads valid saved profiles over the built-ins. Invalid files are skipped and reported.
+/// What [`load_split`] found: the profiles, the files it could not use, and what it changed in memory while loading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedProfiles {
+    pub profiles: Vec<MachineProfile>,
+    /// A file (or the whole folder) that was not loaded: its machine is on the built-in settings.
+    pub skipped: Vec<String>,
+    /// A file that loaded, with something a person should know (job limits raised from an earlier default).
+    pub notes: Vec<String>,
+}
+
+/// Loads valid saved profiles over the built-ins. Invalid files are skipped and reported; the messages also carry
+/// the notes about files that did load ([`load_split`] keeps the two apart).
 pub fn load_all(dir: Option<&Path>) -> (Vec<MachineProfile>, Vec<String>) {
+    let LoadedProfiles { profiles, mut skipped, notes } = load_split(dir);
+    skipped.extend(notes);
+    (profiles, skipped)
+}
+
+/// [`load_all`], with the files that were skipped kept apart from the notes about files that loaded.
+pub fn load_split(dir: Option<&Path>) -> LoadedProfiles {
     let mut profiles = vec![jpt_m7_200(), jpt_m7_200_sim()];
     profiles.extend(om_gantries());
+    let mut messages = Vec::new();
+    let mut notes = Vec::new();
     let Some(dir) = dir else {
-        return (profiles, vec!["machine profile directory is unavailable".to_owned()]);
+        return LoadedProfiles { profiles, skipped: vec!["machine profile directory is unavailable".to_owned()], notes };
     };
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (profiles, Vec::new()),
-        Err(error) => return (profiles, vec![format!("cannot read machine profile directory: {error}")]),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LoadedProfiles { profiles, skipped: messages, notes },
+        Err(error) => return LoadedProfiles { profiles, skipped: vec![format!("cannot read machine profile directory: {error}")], notes },
     };
     let mut paths = entries
         .filter_map(|entry| match entry {
@@ -30,7 +50,6 @@ pub fn load_all(dir: Option<&Path>) -> (Vec<MachineProfile>, Vec<String>) {
         })
         .collect::<Vec<_>>();
     paths.sort_by(|a, b| a.as_ref().ok().cmp(&b.as_ref().ok()));
-    let mut messages = Vec::new();
     for path in paths {
         let path = match path {
             Ok(path) => path,
@@ -53,7 +72,7 @@ pub fn load_all(dir: Option<&Path>) -> (Vec<MachineProfile>, Vec<String>) {
         match loaded {
             Ok(mut profile) => {
                 if profile.limits.upgrade_legacy() {
-                    messages.push(format!(
+                    notes.push(format!(
                         "{}: job limits raised from an earlier default to {} paths / {} points per path / {} points per pass (the file is unchanged)",
                         profile.id.0, profile.limits.max_paths, profile.limits.max_points_per_path, profile.limits.max_points_per_pass
                     ));
@@ -67,7 +86,7 @@ pub fn load_all(dir: Option<&Path>) -> (Vec<MachineProfile>, Vec<String>) {
             Err(error) => messages.push(format!("skipped invalid machine profile {}: {error}", path.display())),
         }
     }
-    (profiles, messages)
+    LoadedProfiles { profiles, skipped: messages, notes }
 }
 
 /// Atomic profile-file store used only by human surfaces.
@@ -148,7 +167,7 @@ mod tests {
         profile.limits = JobLimits::V014;
         store.save(&profile).unwrap();
         let (all, messages) = load_all(Some(dir.path()));
-        assert_eq!(all.iter().find(|item| item.id == profile.id).unwrap().limits, JobLimits::DEFAULT);
+        assert_eq!(all.iter().find(|item| item.id == profile.id).unwrap().limits, openlaser_machine::JobLimits::DEFAULT);
         assert_eq!(messages.len(), 1, "{messages:?}");
 
         profile.limits = JobLimits { max_paths: 5000, max_points_per_path: 2000, max_points_per_pass: 20_000 };
@@ -163,6 +182,26 @@ mod tests {
         let (all, messages) = load_all(Some(dir.path()));
         assert_eq!(all.iter().find(|item| item.id == profile.id).unwrap().limits, JobLimits::DEFAULT, "the built-in stays");
         assert!(messages.len() == 1 && messages[0].contains("at or under"), "{messages:?}");
+    }
+
+    /// A profile saved before 0.1.5 loads with raised job limits: that is a note, never a skipped file, so the
+    /// hardware tool does not refuse the machine (it did, 0.1.5 to 0.1.7).
+    #[test]
+    fn a_profile_on_an_earlier_default_loads_with_a_note_and_is_not_skipped() {
+        for earlier in [openlaser_machine::JobLimits::LEGACY, openlaser_machine::JobLimits::V014] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut profile = jpt_m7_200();
+            profile.limits = earlier;
+            fs::write(dir.path().join(format!("{}.json", profile.id.0)), serde_json::to_vec(&profile).unwrap()).unwrap();
+            let loaded = load_split(Some(dir.path()));
+            assert!(loaded.skipped.is_empty(), "{:?}", loaded.skipped);
+            assert!(loaded.notes.len() == 1 && loaded.notes[0].contains("job limits raised"), "{:?}", loaded.notes);
+            assert_eq!(loaded.profiles.iter().find(|item| item.id == profile.id).unwrap().limits, openlaser_machine::JobLimits::DEFAULT);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("bad.json"), b"{}").unwrap();
+        let loaded = load_split(Some(dir.path()));
+        assert!(loaded.skipped.len() == 1 && loaded.notes.is_empty(), "an invalid file is still skipped");
     }
 
     #[test]

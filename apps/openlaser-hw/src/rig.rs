@@ -288,7 +288,9 @@ impl EngineRig {
     pub fn open(spec: &RigSpec, profiles_dir: Option<&Path>, sim_cfg: &SimConfig, sim_inputs: &SimInputs, clock: Arc<dyn Clock>) -> Result<Self, HwError> {
         // The hardware gate comes first: without `hw` nothing past this line runs for a real device.
         let usb = if spec.device.sim { None } else { Some(usb_provider()?) };
-        let loaded = openlaser_format::machines::load_all(profiles_dir);
+        // Only a file that was skipped refuses: a note about a file that loaded (job limits raised) does not.
+        let split = openlaser_format::machines::load_split(profiles_dir);
+        let loaded = (split.profiles, split.skipped);
         Self::open_loaded(spec, usb, loaded, profiles_dir, sim_cfg, sim_inputs, clock)
     }
 
